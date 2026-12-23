@@ -60,7 +60,7 @@ dependencies:
       - timm
       - hgtk
       - Korpora
-      # - fasttext
+      - fasttext
       # - fasttext-wheel
       - sentencepiece
       - protobuf>=5.26.0
@@ -78,7 +78,7 @@ dependencies:
       # -------------------------------------------------------------
       
       # 맥용 mecab
-      # - mecab-python3
+      - mecab-python3
       
       # 윈도우용 (윈도우 환경이실 경우 위 mecab-python3 대신 아래 주석을 풀고 사용하세요)
-      - python-mecab-ko
+      # - python-mecab-ko
