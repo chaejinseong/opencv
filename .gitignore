@@ -2,3 +2,7 @@
 __pycache__/
 .DS_Store
 .env
+# 모델 가중치·Hugging Face 캐시 (재생성 가능, GitHub 100MB 제한 초과)
+opencv/resource/datasets/weights/
+opencv/resource/datasets/kbsooo___*/
+*.lock

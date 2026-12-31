@@ -1,0 +1,921 @@
+======================================================================
+[1] 코드 (In [49])
+======================================================================
+import csv
+import datetime
+import os
+import platform
+import random
+import time
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.image as image
+from dotenv import load_dotenv
+
+import torch
+import torch.nn.functional as F
+from tqdm import tqdm
+from datasets import load_dataset
+from torch.nn.utils.rnn import pad_sequence
+
+# Hugging Face Transformers & Datasets
+from datasets import Dataset
+from transformers import (
+    BertConfig,
+    BertForSequenceClassification,
+    BertTokenizer,
+    get_linear_schedule_with_warmup,
+    pipeline,
+    AutoTokenizer
+)
+# PyTorch 데이터 로딩, 패딩 및 최적화
+from torch.nn.utils.rnn import pad_sequence
+from torch.optim import Adam, AdamW
+from torch.utils.data import (
+    DataLoader,
+    RandomSampler,
+    SequentialSampler,
+    TensorDataset,
+)
+
+# scikit-learn 데이터 분할 및 평가 지표
+from sklearn.metrics import (
+    accuracy_score,
+    f1_score,
+    hamming_loss,
+    roc_auc_score,
+)
+from sklearn.model_selection import train_test_split
+
+# .env 파일 읽기
+load_dotenv()
+
+# 1. 운영체제별 한글 폰트 설정
+if platform.system() == 'Windows':
+    plt.rc('font', family='Malgun Gothic')
+elif platform.system() == 'Darwin': # Mac OS
+    plt.rc('font', family='AppleGothic')
+else: # Linux (Colab 등)
+    plt.rc('font', family='NanumBarunGothic')
+
+# 2. 마이너스 기호(-) 깨짐 방지
+# plt.rcParams['axes.unicode_minus'] = False
+
+if torch.cuda.is_available():
+    device = torch.device("cuda")
+elif torch.mps.is_available():
+    device = torch.device("mps")
+elif torch.xpu.is_available():
+    device = torch.device("xpu")
+else:
+    device = torch.device("cpu")
+
+print(f"현재 선택된 장치: {device}")
+
+--- 출력 ---
+현재 선택된 장치: mps
+
+======================================================================
+[2] 코드 (In [50])
+======================================================================
+base_path = r"/Users/kdt_0900_cjs/multi_modal/resource/datasets"
+
+======================================================================
+[3] 설명
+======================================================================
+## 실습, 
+
+======================================================================
+[4] 설명
+======================================================================
+[문항 1] KoBERT/KcBERT 기반 pipeline 의도 분류 및 매트릭스 평가 구현 (40점)
+
+Hugging Face 명지대학교(MJU) 대화 의도 멀티 클래스 데이터셋을 대상으로 KoBERT 또는 KcBERT 모델과 pipeline("text-classification")을 활용해 학생 발화의 의도를 분류하고,
+
+평가 매트릭스(Confusion Matrix, Accuracy, Macro/Weighted F1 등)를 산출·저장하는 Python 코드를 작성하시오.
+
+필수 반영 사항은 device 지정(자동 이동), max_length=512, function_to_apply="softmax" 설정, 빈 발화·결측치 및 라벨 예외 처리이다.
+
+
+
+[문항 2] 한국어 특화 언어 모델 특성 및 트레이드오프 분석 (25점) 일반 다국어 모델 대비 국내 실제 한국어 데이터 기반으로 학습된 KoBERT와 KcBERT의 차이점(학습 도메인, 구어체·오탈자·신조어 대응력, 토크나이저 특성)을 바탕으로, max_length 설정, 배치 크기, 모델 선택이 분류 정확도, 추론 지연시간, GPU/CPU 메모리 사용량에 미치는 영향을 서술하시오.
+
+
+
+[문항 3] 의도 분류 한계 진단 및 보완 방안 (20점) 혼동 행렬(Confusion Matrix)과 오분류 사례 분석을 통해 학사 상담 다중 클래스 분류에서 발생하는 한계(유사 의도 간 경계 모호성, 복합 질문의 단일 라벨 한계, 클래스 불균형에 따른 소수 클래스 저성능 등)를 2가지 이상 도출하고, 데이터 증강·임계값 조정·후처리·앙상블 등 실무적 보완 방안을 제시하시오.
+
+
+
+[문항 4] 제출물 무결성 및 운영 보안 점검 (15점) .py 구현체를 .zip으로 압축해 제출하기 전 확인해야 할 체크리스트(상대 경로 기반 실행, __pycache__/가상환경/Hugging Face 가중치 캐시 제외, API 토큰·자격증명 미포함, 파일명 규칙 및 마감 기한 준수)를 작성하시오.
+
+======================================================================
+[5] 설명
+======================================================================
+# KoBERT / KcBERT
+- KoBERT와 KcBERT는 한국어의 특수한 형태소 구조와 문맥을 효과적으로 학습할 수 있도록 특화된 한국어 사전 학습 언어 모델입니다. 일반적인 다국어 모델과 달리 국내 온라인 커뮤니티나 뉴스 등 실제 한국어 데이터 기반으로 학습되어 있어, 국내 텍스트 분류나 감성 분석, 의도 파악 작업에서 훨씬 뛰어난 성능과 자연스러운 문맥 이해 능력을 보여줍니다.
+  
+# 의도(Intent) 멀티 클래스 데이터셋 (고객 센터/상담 도메인)
+- 특징: 명지대학교(MJU) 학생들의 실제 발화(질문)를 기반으로 구축된 챗봇 의도(Intent) 멀티 클래스 분류 데이터셋입니다.  
+  학생들이 LMS, 도서관, 출석, 성적 등 학사 행정 업무를 처리할 때 던지는 다양한 질문 목적을 판별하기 위해 사용됩니다.
+- [허깅페이스 명지대 대화 의도 데이터셋](https://huggingface.co/datasets/kbsooo/mjuclaw-intent-dataset/blame/main/README.md)
+
+======================================================================
+[6] 코드 (In [62])
+======================================================================
+weights_path = os.path.join(base_path, "weights")
+
+======================================================================
+[7] 코드 (In [149])
+======================================================================
+model2 = BertForSequenceClassification.from_pretrained(
+    "skt/kobert-base-v1",
+    num_labels = 15,
+    cache_dir=weights_path
+).to(device)
+
+--- 출력 ---
+Loading weights:   0%|          | 0/199 [00:00<?, ?it/s]
+[transformers] BertForSequenceClassification LOAD REPORT from: skt/kobert-base-v1
+Key               | Status  | 
+------------------+---------+-
+classifier.bias   | MISSING | 
+classifier.weight | MISSING | 
+
+Notes:
+- MISSING:	those params were newly initialized because missing from the checkpoint. Consider training on your downstream task.
+
+======================================================================
+[8] 코드 (In [64])
+======================================================================
+model2
+
+--- 출력 ---
+BertForSequenceClassification(
+  (bert): BertModel(
+    (embeddings): BertEmbeddings(
+      (word_embeddings): Embedding(8002, 768, padding_idx=1)
+      (position_embeddings): Embedding(512, 768)
+      (token_type_embeddings): Embedding(2, 768)
+      (LayerNorm): LayerNorm((768,), eps=1e-12, elementwise_affine=True, bias=True)
+      (dropout): Dropout(p=0.1, inplace=False)
+    )
+    (encoder): BertEncoder(
+      (layer): ModuleList(
+        (0-11): 12 x BertLayer(
+          (attention): BertAttention(
+            (self): BertSelfAttention(
+              (query): Linear(in_features=768, out_features=768, bias=True)
+              (key): Linear(in_features=768, out_features=768, bias=True)
+              (value): Linear(in_features=768, out_features=768, bias=True)
+              (dropout): Dropout(p=0.1, inplace=False)
+            )
+            (output): BertSelfOutput(
+              (dense): Linear(in_features=768, out_features=768, bias=True)
+              (LayerNorm): LayerNorm((768,), eps=1e-12, elementwise_affine=True, bias=True)
+              (dropout): Dropout(p=0.1, inplace=False)
+            )
+          )
+          (intermediate): BertIntermediate(
+            (dense): Linear(in_features=768, out_features=3072, bias=True)
+            (intermediate_act_fn): GELUActivation()
+          )
+          (output): BertOutput(
+            (dense): Linear(in_features=3072, out_features=768, bias=True)
+            (LayerNorm): LayerNorm((768,), eps=1e-12, elementwise_affine=True, bias=True)
+            (dropout): Dropout(p=0.1, inplace=False)
+          )
+        )
+      )
+    )
+    (pooler): BertPooler(
+      (dense): Linear(in_features=768, out_features=768, bias=True)
+      (activation): Tanh()
+    )
+  )
+  (dropout): Dropout(p=0.1, inplace=False)
+  (classifier): Linear(in_features=768, out_features=15, bias=True)
+)
+
+======================================================================
+[9] 코드 (In [65])
+======================================================================
+#load_dataset : 허깅페이스에서 데이터셋 가져오는 모듈
+dataset = load_dataset("kbsooo/mjuclaw-intent-dataset", cache_dir = base_path)
+print(dataset)
+
+--- 출력 ---
+README.md:   0%|          | 0.00/6.40k [00:00<?, ?B/s]
+Ignoring part of dataset_info from the dataset card: The `splits` field in YAML is malformed or missing the name/num_examples/num_bytes fields
+train.jsonl:   0%|          | 0.00/386k [00:00<?, ?B/s]
+val.jsonl:   0%|          | 0.00/70.1k [00:00<?, ?B/s]
+Generating train split:   0%|          | 0/3809 [00:00<?, ? examples/s]
+Generating validation split:   0%|          | 0/665 [00:00<?, ? examples/s]
+DatasetDict({
+    train: Dataset({
+        features: ['text', 'intent'],
+        num_rows: 3809
+    })
+    validation: Dataset({
+        features: ['text', 'intent'],
+        num_rows: 665
+    })
+})
+
+======================================================================
+[10] 코드 (In [120])
+======================================================================
+train_texts = dataset["train"]["text"]
+train_intents = dataset["train"]["intent"]
+
+val_texts = dataset["validation"]["text"]
+val_intents = dataset["validation"]["intent"]
+
+======================================================================
+[11] 코드 (In [121])
+======================================================================
+train_intents
+
+--- 출력 ---
+Column([13, 3, 14, 0, 6, ...])
+
+======================================================================
+[12] 설명
+======================================================================
+### 데이터 프레임을 만들어서 결측치를 확인하고 진행해도 되고, 결측치 문자 스플릿, 토크나이저 정수 임베딩, 학습테이더 등 학습 테스트
+
+======================================================================
+[13] 코드 (In [122])
+======================================================================
+df = dataset["train"].to_pandas()
+val_df = dataset["validation"].to_pandas()
+
+print(df.isnull().sum())
+print(val_df.isnull().sum())
+
+df = df.dropna().reset_index(drop=True)
+val_df = val_df.dropna().reset_index(drop=True)
+
+print(len(df), len(val_df))
+df.head()
+
+--- 출력 ---
+text      0
+intent    0
+dtype: int64
+text      0
+intent    0
+dtype: int64
+3809 665
+                                                text  intent
+0                      고대 문명이 갑자기 사라진 사례 중 유명한 거 하나만      13
+1  인강을 틈날 때마다 끊어서 봤더니 어디까지 봤는지 기억이 안 남 남은 영상만 먼저 ...       3
+2                      같은 분반 사람들 중 누가 결석 많은지 알 수 있음?      14
+3                                            안한거 체크해       0
+4                                   전체 GPA 확인만 부탁드려요       6
+
+======================================================================
+[14] 코드 (In [123])
+======================================================================
+mj_df = df.copy()
+
+======================================================================
+[15] 코드 (In [124])
+======================================================================
+names = dataset["train"].features["intent"].names
+
+labels = {name: i for i, name in enumerate(names)}
+id2label = {i: name for i, name in enumerate(names)}
+print(id2label)
+
+--- 출력 ---
+{0: 'service.lms.unsubmitted', 1: 'service.lms.due_assignments', 2: 'service.lms.unread_notices', 3: 'service.lms.incomplete_online', 4: 'service.lms.digest', 5: 'service.ucheck.attendance', 6: 'service.msi.grades', 7: 'service.msi.schedule', 8: 'service.library.search', 9: 'service.library.my_loans', 10: 'service.news.recent', 11: 'service.news.search', 12: 'service.cafeteria.today', 13: 'chat', 14: 'abuse'}
+
+======================================================================
+[16] 코드 (In [125])
+======================================================================
+train_df, test_df = train_test_split(
+    mj_df,
+    test_size = 0.1,
+    random_state=2026,
+    stratify=mj_df["intent"]
+)
+
+======================================================================
+[17] 코드 (In [126])
+======================================================================
+def clean(d):
+    d = d[d["text"].str.strip() != ""]       
+    d = d[d["intent"].isin(id2label.keys())] 
+    return d.reset_index(drop=True)
+
+train_df, val_df, test_df = clean(train_df), clean(val_df), clean(test_df)
+print(len(train_df), len(val_df), len(test_df))
+
+--- 출력 ---
+3428 665 381
+
+======================================================================
+[18] 코드 (In [128])
+======================================================================
+tokenizer2 = AutoTokenizer.from_pretrained("skt/kobert-base-v1")
+
+======================================================================
+[19] 코드 (In [129])
+======================================================================
+print(type(tokenizer2).__name__, len(tokenizer2))
+print(tokenizer2.pad_token_id)
+print(tokenizer2.tokenize("전체 GPA 확인만 부탁드려요"))
+
+--- 출력 ---
+XLNetTokenizer 8002
+1
+['▁', '전체', '▁G', 'P', 'A', '▁', 'ᄒ', 'ᅪᆨ', 'ᄋ', 'ᅵ', 'ᆫ만', '▁', '부탁드려', 'ᄋ', 'ᅭ']
+
+======================================================================
+[20] 코드 (In [130])
+======================================================================
+# KoBERT가 XLNetTokenizer로 로드되어 한글이 자모로 분리되는 문제 보정
+from tokenizers import normalizers, processors, Regex
+
+b = tokenizer2.backend_tokenizer
+b.normalizer = normalizers.Sequence([
+    normalizers.NFKC(),
+    normalizers.Replace(Regex(r"\s+"), " "),
+    normalizers.Strip(),
+])
+b.post_processor = processors.TemplateProcessing(
+    single="[CLS] $A [SEP]",
+    pair="[CLS] $A [SEP] $B:1 [SEP]:1",
+    special_tokens=[("[CLS]", tokenizer2.cls_token_id),
+                    ("[SEP]", tokenizer2.sep_token_id)],
+)
+tokenizer2.padding_side = "right"
+
+ids = tokenizer2("전체 GPA 확인만 부탁드려요", padding="max_length", max_length=24)["input_ids"]
+print(tokenizer2.convert_ids_to_tokens(ids))
+
+--- 출력 ---
+['[CLS]', '▁전체', '▁G', 'P', 'A', '▁확인', '만', '▁부탁', '드', '려', '요', '[SEP]', '[PAD]', '[PAD]', '[PAD]', '[PAD]', '[PAD]', '[PAD]', '[PAD]', '[PAD]', '[PAD]', '[PAD]', '[PAD]', '[PAD]']
+
+======================================================================
+[21] 코드 (In [131])
+======================================================================
+#모델이 읽을 수 잇는 숫자 텐서로 변환
+MAX_LEN = 64
+
+def preprocess_data(sentences, labels, tokenizer2, max_len=MAX_LEN):
+    encoded = tokenizer2(
+        list(sentences),
+        padding="max_length",
+        truncation=True,
+        max_length=max_len,
+        return_tensors="pt"
+    )
+
+    X = encoded["input_ids"]   
+    y = torch.tensor(list(labels))
+    mask = encoded["attention_mask"]
+
+    return X, mask, y
+
+======================================================================
+[22] 코드 (In [132])
+======================================================================
+X_train, train_mask, y_train = preprocess_data(train_df["text"], train_df["intent"], tokenizer2)
+X_val, val_mask, y_val = preprocess_data(val_df["text"], val_df["intent"], tokenizer2)
+X_test, test_mask, y_test = preprocess_data(test_df["text"], test_df["intent"], tokenizer2)
+
+======================================================================
+[23] 코드 (In [133])
+======================================================================
+train_dataset = TensorDataset(X_train, train_mask, y_train)
+val_dataset = TensorDataset(X_val, val_mask, y_val)
+test_dataset = TensorDataset(X_test, test_mask, y_test)
+
+======================================================================
+[24] 코드 (In [134])
+======================================================================
+train_sampler = RandomSampler(train_dataset)
+train_dataloader = DataLoader(train_dataset, batch_size=64, shuffle=True)
+val_dataloader = DataLoader(val_dataset, batch_size=64, shuffle=False)
+test_dataloader = DataLoader(test_dataset, batch_size=64, shuffle=False)
+
+======================================================================
+[25] 코드 (In [151])
+======================================================================
+optimizer2 = AdamW(model2.parameters(), lr=2e-5, eps=1e-8)
+
+======================================================================
+[26] 코드 (In [136])
+======================================================================
+epochs = 5
+
+total_steps = len(train_dataloader) * epochs
+
+
+======================================================================
+[27] 코드 (In [153])
+======================================================================
+num_warmup_steps = int(total_steps * 0.1)
+scheduler2 = get_linear_schedule_with_warmup(optimizer2, num_warmup_steps = num_warmup_steps, num_training_steps= total_steps)
+
+======================================================================
+[28] 코드 (In [138])
+======================================================================
+seed_val= 2026
+random.seed(seed_val)
+np.random.seed(seed_val)
+torch.manual_seed(seed_val)
+
+--- 출력 ---
+<torch._C.Generator at 0x126673990>
+
+======================================================================
+[29] 코드 (In [174])
+======================================================================
+#예측과 정답을 비교해서 정확도와 F1 3종을 돌려준다
+
+def metrics(predictions, labels):
+    y_pred = predictions
+    y_true= labels
+
+    accuracy = accuracy_score(y_true, y_pred)
+    f1_macro_average = f1_score(y_true=y_true, y_pred=y_pred, average="macro", zero_division=0)
+    f1_micro_average = f1_score(y_true=y_true, y_pred=y_pred, average="micro", zero_division=0)
+    f1_weighted_average = f1_score(y_true=y_true, y_pred=y_pred, average="weighted", zero_division=0)
+
+    metrics = {
+        "accuracy" : accuracy,
+        "f1_macro_average": f1_macro_average,
+        "f1_micro_average": f1_micro_average,
+        "f1_weighted_average": f1_weighted_average,
+        "y_pred": y_pred,
+        "y_true": y_true
+    }
+
+    return metrics
+
+======================================================================
+[30] 코드 (In [140])
+======================================================================
+# 훈련데이터로 한바퀴 학습
+
+def train_one_epoch_classification(model, dataloader, optimizer, scheduler, device="cpu"):
+    model.train()
+    total_loss = 0.0
+    all_preds = []
+    all_labels = []
+
+    # 실시간 진행 상황 표시
+    progress_bar = tqdm(dataloader, desc="Training", leave=False)
+
+    for batch in progress_bar:
+        batch = tuple(t.to(device) for t in batch)
+        b_input_ids, b_input_mask, b_labels = batch
+
+        # 모델 학습
+        optimizer.zero_grad() # 이전 기울기 지우고 초기화
+
+        # bert(input_ids, attention_mask, labels)
+        outputs = model(input_ids=b_input_ids, attention_mask=b_input_mask, labels=b_labels) # 예측값
+        loss = outputs.loss # 얼마나 틀렸는지 loss 구한다.
+        total_loss += loss.item()
+        
+        loss.backward() # 가중치마다 기울기 계산
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0) # 기울기 폭주 방지
+        optimizer.step() # 가중치 수정
+        scheduler.step()
+
+        # 실시간 tqdm 현재 배치 손실 loss를 출력
+        progress_bar.set_postfix({"batch_loss": f"{loss.item():.4f}"})
+        
+        logits = outputs.logits
+        preds = torch.argmax(logits, dim=-1)
+        all_preds.extend(preds.cpu().tolist())
+        all_labels.extend(b_labels.cpu().tolist())
+
+    avg_loss = total_loss / len(dataloader)
+    return avg_loss, all_preds, all_labels
+
+======================================================================
+[31] 코드 (In [141])
+======================================================================
+#가중치를 바꾸지 않고 검증
+
+@torch.no_grad()
+def evaluate_classification(model, dataloader, metrics_fn, device="cpu"):
+    model.eval()
+    total_loss = 0.0
+    all_preds = []
+    all_labels = []
+
+    for batch in dataloader:
+        batch = tuple(t.to(device) for t in batch)
+        b_input_ids, b_input_mask, b_labels = batch
+
+        # bert(input_ids, attention_mask, labels)
+        outputs = model(input_ids=b_input_ids, attention_mask=b_input_mask, labels=b_labels) # 예측값
+        loss = outputs.loss # 얼마나 틀렸는지 loss 구한다.
+        total_loss += loss.item()
+        
+        logits = outputs.logits
+        preds = torch.argmax(logits, dim=-1)
+        all_preds.extend(preds.cpu().tolist())
+        all_labels.extend(b_labels.cpu().tolist())
+
+    # 평균 손실 계산
+    avg_loss = total_loss / len(dataloader)
+
+    metrics = metrics_fn(all_preds, all_labels)
+    return avg_loss, metrics
+
+======================================================================
+[32] 코드 (In [142])
+======================================================================
+#전체 학습을 지휘
+
+def train_model_classification(
+    model, model_name, train_loader, val_loader, optimizer, epochs, device, save_base_dir,
+    scheduler, metrics_fn, early_stopping=None
+):
+    save_dir = os.path.join(save_base_dir, model_name)
+    os.makedirs(save_dir, exist_ok=True)
+
+    history = {
+        "train_loss": [], "val_loss": [], 
+        "train_acc": [], "val_acc": [],
+        "train_f1_weighted": [], "val_f1_weighted": []
+    }
+
+    # 학습 및 평가, 베스트 모델 저장
+    print(f"=============================={model_name} 학습 시작==============================")
+    for epoch in range(epochs):
+        # 학습 루프
+        train_loss, all_preds, all_labels = train_one_epoch_classification(model, train_loader, optimizer, scheduler, device)
+        train_metrics = metrics_fn(all_preds, all_labels)
+        train_acc = train_metrics["accuracy"]
+        train_f1_weighted = train_metrics["f1_weighted_average"]
+
+        # 검증 루프
+        val_loss, val_metrics = evaluate_classification(model, val_loader, metrics_fn, device)
+        val_acc = val_metrics["accuracy"]
+        val_f1_weighted = val_metrics["f1_weighted_average"]
+
+        print(f"[Epoch: {epoch + 1}] | Train Loss: {train_loss:.4f} | Train Accuracy: {train_acc:.2f}% | Train F1(W): {train_f1_weighted:.4f}")
+        print(f"[Epoch: {epoch + 1}] | Validation Loss: {val_loss:.4f} | Validation Accuracy: {val_acc:.2f}% | Validation F1(W): {val_f1_weighted:.4f}")
+
+        history["train_loss"].append(train_loss)
+        history["val_loss"].append(val_loss)
+        history["train_acc"].append(train_acc)
+        history["val_acc"].append(val_acc)
+        history["train_f1_weighted"].append(train_f1_weighted)
+        history["val_f1_weighted"].append(val_f1_weighted)
+
+        # Ealry Stpping 객체를 이용해서 모델을 저장
+        if early_stopping is not None:
+            early_stopping.path = os.path.join(save_dir, "best_model.pth")
+            early_stopping(val_loss, model)
+
+            if early_stopping.early_stop:
+                print(f"조기 종료 발동! {epoch + 1}에서 멈춥니다.")
+                break
+
+        else:
+            if epoch == 0 or val_loss < history["val_loss"][-2]:
+                torch.save(model.state_dict(), os.path.join(save_dir, "best_model.pth"))
+
+    torch.save(model.state_dict(), os.path.join(save_dir, "last-model.pth"))
+    print(f"=============================={model_name} 학습 종료==============================")
+    return history
+
+======================================================================
+[33] 코드 (In [143])
+======================================================================
+# 최고 모델 저장, 조기종료
+
+class EarlyStopping:
+    # patience: 학습시 모델 성능이 몇 번 까지 개선되지 않으면 종료할 지의 횟수
+    def __init__(self, patience=10, min_delta=0.0, path="best_model.pth"):
+        self.patience = patience
+        self.min_delta = min_delta
+        self.path = path
+        self.best_loss = None
+        self.counter = 0
+        self.early_stop = False
+
+    def __call__(self, val_loss, model):
+        if self.best_loss is None:
+            self.best_loss = val_loss
+            self.save_checkpoint(model)
+
+        elif val_loss < self.best_loss - self.min_delta:
+            #잔차가 적어지는것 -> 개선되는 것
+            self.best_loss = val_loss
+            self.counter = 0
+            self.save_checkpoint(model)
+
+        else:
+            #같거나 나빠질 때
+            self.counter += 1
+            if self.counter >= self.patience:
+                self.early_stop = True
+                
+
+    def save_checkpoint(self, model):
+        torch.save(model.state_dict(), self.path)
+    
+
+======================================================================
+[34] 코드 (In [144])
+======================================================================
+early_stopping2 = EarlyStopping(patience=5, min_delta = 0.001)
+
+======================================================================
+[35] 코드 (In [145])
+======================================================================
+import gc
+for name in ["model1", "optimizer1", "scheduler1", "pipe", "model2", "optimizer2", "scheduler2"]:
+    globals().pop(name, None)
+gc.collect()
+if torch.backends.mps.is_available():
+    torch.mps.empty_cache()
+print(device)
+
+--- 출력 ---
+mps
+
+======================================================================
+[36] 코드 (In [146])
+======================================================================
+lens = [len(tokenizer2(t)["input_ids"]) for t in train_df["text"]]
+print(max(lens), sum(l > 64 for l in lens))
+
+--- 출력 ---
+47 0
+
+======================================================================
+[37] 코드 (In [154])
+======================================================================
+kobert_history = train_model_classification(
+    model = model2,
+    model_name = "KoBERT-Intent",
+    train_loader = train_dataloader,
+    val_loader=val_dataloader,
+    optimizer = optimizer2,
+    epochs = 5,
+    device = device,
+    save_base_dir = os.path.join(base_path, "weights"),
+    scheduler=scheduler2,
+    metrics_fn = metrics,
+    early_stopping = early_stopping2 #객체전달
+)
+
+--- 출력 ---
+==============================KoBERT-Intent 학습 시작==============================
+[Epoch: 1] | Train Loss: 2.6800 | Train Accuracy: 0.11% | Train F1(W): 0.0937
+[Epoch: 1] | Validation Loss: 2.5404 | Validation Accuracy: 0.26% | Validation F1(W): 0.2238
+[Epoch: 2] | Train Loss: 2.2855 | Train Accuracy: 0.52% | Train F1(W): 0.4932
+[Epoch: 2] | Validation Loss: 1.8695 | Validation Accuracy: 0.72% | Validation F1(W): 0.6900
+[Epoch: 3] | Train Loss: 1.6377 | Train Accuracy: 0.77% | Train F1(W): 0.7559
+[Epoch: 3] | Validation Loss: 1.3444 | Validation Accuracy: 0.80% | Validation F1(W): 0.7884
+[Epoch: 4] | Train Loss: 1.2478 | Train Accuracy: 0.86% | Train F1(W): 0.8609
+[Epoch: 4] | Validation Loss: 1.1005 | Validation Accuracy: 0.85% | Validation F1(W): 0.8403
+[Epoch: 5] | Train Loss: 1.0656 | Train Accuracy: 0.90% | Train F1(W): 0.8987
+[Epoch: 5] | Validation Loss: 1.0202 | Validation Accuracy: 0.87% | Validation F1(W): 0.8656
+==============================KoBERT-Intent 학습 종료==============================
+
+======================================================================
+[38] 코드 (In [155])
+======================================================================
+best_model_path = os.path.join(base_path, "weights", "KoBERT-Intent", "best_model.pth")
+model2.load_state_dict(torch.load(best_model_path, map_location=device))
+
+--- 출력 ---
+<All keys matched successfully>
+
+======================================================================
+[39] 코드 (In [175])
+======================================================================
+avg_loss, metrics_result = evaluate_classification(
+    model = model2,
+    dataloader = test_dataloader,
+    metrics_fn = metrics,
+    device = device
+)
+
+======================================================================
+[40] 코드 (In [164])
+======================================================================
+pipe2 = pipeline(
+    "text-classification",
+    model = model2,
+    tokenizer=tokenizer2,
+    device = device,
+    max_length=512,
+    function_to_apply="softmax",
+    truncation=True
+)
+
+======================================================================
+[41] 코드 (In [165])
+======================================================================
+label_dict = {
+    "LABEL_0": "LMS 미제출 과제",
+    "LABEL_1": "LMS 마감 예정 과제",
+    "LABEL_2": "LMS 안 읽은 공지",
+    "LABEL_3": "LMS 미완료 온라인 강의",
+    "LABEL_4": "LMS 요약",
+    "LABEL_5": "출석 조회",
+    "LABEL_6": "성적 조회",
+    "LABEL_7": "시간표 조회",
+    "LABEL_8": "도서관 자료 검색",
+    "LABEL_9": "내 대출 현황",
+    "LABEL_10": "최근 소식",
+    "LABEL_11": "소식 검색",
+    "LABEL_12": "오늘의 학식",
+    "LABEL_13": "일반 대화",
+    "LABEL_14": "부적절한 요청",
+}
+
+result = pipe2("전체 GPA 확인만 부탁드려요")
+print(label_dict.get(result[0]["label"], "알 수 없음"), result)
+
+--- 출력 ---
+성적 조회 [{'label': 'LABEL_6', 'score': 0.6057641506195068}]
+
+======================================================================
+[42] 코드 (In [169])
+======================================================================
+# 문장 하나를 예측
+
+def prediction(text):
+    if not isinstance(text, str) or not text.strip():
+        return ("빈 발화 또는 결측치", text, 0.0)
+    result = pipe2(text)
+    pred_label = result[0]["label"]
+    score = result[0]["score"]
+    return (label_dict.get(pred_label, "알 수 없음"), text, round(score * 100, 2))
+
+print(prediction("빌린 책 언제까지 반납해야 돼?"))
+print(prediction("   "))
+print(prediction(None))
+
+--- 출력 ---
+('내 대출 현황', '빌린 책 언제까지 반납해야 돼?', 56.53)
+('빈 발화 또는 결측치', '   ', 0.0)
+('빈 발화 또는 결측치', None, 0.0)
+
+======================================================================
+[43] 코드 (In [179])
+======================================================================
+pred = [prediction(text) for text in test_df["text"]]
+pred_names = [p[0] for p in pred]
+true_names = [label_names[i] for i in test_df["intent"]]
+
+print("pipeline 정확도:", accuracy_score(true_names, pred_names))
+
+--- 출력 ---
+pipeline 정확도: 0.9002624671916011
+
+======================================================================
+[44] 코드 (In [171])
+======================================================================
+print(prediction("빌린 책 언제까지 반납해야 돼?"))
+
+--- 출력 ---
+('내 대출 현황', '빌린 책 언제까지 반납해야 돼?', 56.53)
+
+======================================================================
+[45] 코드 (In [172])
+======================================================================
+print(avg_loss, metrics_result)
+
+--- 출력 ---
+1.004056582848231 {'accuracy': 0.9002624671916011, 'f1_macro_average': 0.8991755920216951, 'f1_micro_average': 0.9002624671916011, 'f1_weighted_average': 0.8992803476798343}
+
+======================================================================
+[46] 코드 (In [ ])
+======================================================================
+
+
+======================================================================
+[47] 코드 (In [176])
+======================================================================
+import json
+from sklearn.metrics import confusion_matrix
+
+
+save_dir = os.path.join(base_path, "results")
+os.makedirs(save_dir, exist_ok=True)
+
+label_names = list(label_dict.values())
+cm = pd.DataFrame(
+    confusion_matrix(metrics_result["y_true"], metrics_result["y_pred"], labels=list(range(15))),
+    index=label_names, columns=label_names
+)
+cm.to_csv(os.path.join(save_dir, "confusion_matrix.csv"), encoding="utf-8-sig")
+
+# 점수만 저장 (문장별 예측값은 제외)
+scores = {k: v for k, v in metrics_result.items() if k not in ("y_pred", "y_true")}
+with open(os.path.join(save_dir, "metrics.json"), "w", encoding="utf-8") as f:
+    json.dump({"avg_loss": avg_loss, **scores}, f, ensure_ascii=False, indent=2)
+
+print(scores)
+cm
+
+
+
+--- 출력 ---
+{'accuracy': 0.9002624671916011, 'f1_macro_average': 0.8991755920216951, 'f1_micro_average': 0.9002624671916011, 'f1_weighted_average': 0.8992803476798343}
+                LMS 미제출 과제  LMS 마감 예정 과제  LMS 안 읽은 공지  LMS 미완료 온라인 강의  LMS 요약  \
+LMS 미제출 과제              24             1            0               0       0   
+LMS 마감 예정 과제             3            21            0               0       0   
+LMS 안 읽은 공지              0             0           25               0       0   
+LMS 미완료 온라인 강의           0             0            0              25       0   
+LMS 요약                   1             1            1               0      17   
+출석 조회                    2             0            0               0       0   
+성적 조회                    0             0            0               0       0   
+시간표 조회                   0             0            0               2       1   
+도서관 자료 검색                0             0            0               0       0   
+내 대출 현황                  0             2            0               0       0   
+최근 소식                    0             0            1               0       0   
+소식 검색                    0             0            0               0       0   
+오늘의 학식                   0             0            0               0       0   
+일반 대화                    0             0            0               0       0   
+부적절한 요청                  0             0            1               0       0   
+
+                출석 조회  성적 조회  시간표 조회  도서관 자료 검색  내 대출 현황  최근 소식  소식 검색  \
+LMS 미제출 과제          0      0       0          0        0      0      0   
+LMS 마감 예정 과제        0      0       1          0        0      0      0   
+LMS 안 읽은 공지         0      0       0          0        0      0      0   
+LMS 미완료 온라인 강의      0      0       0          0        0      0      0   
+LMS 요약              0      0       3          1        0      0      0   
+출석 조회              22      0       1          0        0      0      0   
+성적 조회               0     25       0          0        0      0      0   
+시간표 조회              0      0      23          0        0      0      0   
+도서관 자료 검색           0      0       0         24        0      0      0   
+내 대출 현황             0      0       0          0       24      0      0   
+최근 소식               0      0       0          0        0     23      0   
+소식 검색               0      0       0          0        0      0     25   
+오늘의 학식              0      0       0          0        0      0      0   
+일반 대화               0      0       2          0        0      0      0   
+부적절한 요청             2      0       0          0        0      0      2   
+
+                오늘의 학식  일반 대화  부적절한 요청  
+LMS 미제출 과제           0      0        0  
+LMS 마감 예정 과제         0      0        0  
+LMS 안 읽은 공지          0      0        0  
+LMS 미완료 온라인 강의       0      0        0  
+LMS 요약               0      1        0  
+출석 조회                0      0        0  
+성적 조회                0      0        0  
+시간표 조회               0      0        0  
+도서관 자료 검색            0      0        2  
+내 대출 현황              0      0        0  
+최근 소식                0      2        0  
+소식 검색                1      0        0  
+오늘의 학식              25      0        0  
+일반 대화                0     22        2  
+부적절한 요청              0      2       18
+
+======================================================================
+[48] 설명
+======================================================================
+[문항 2] 한국어 특화 언어 모델 특성 및 트레이드오프 분석 (25점) 일반 다국어 모델 대비 국내 실제 한국어 데이터 기반으로 학습된 KoBERT와 KcBERT의 차이점(학습 도메인, 구어체·오탈자·신조어 대응력, 토크나이저 특성)을 바탕으로, max_length 설정, 배치 크기, 모델 선택이 분류 정확도, 추론 지연시간, GPU/CPU 메모리 사용량에 미치는 영향을 서술하시오.
+
+답변: 
+- KoBERT : 한국어 위키 약 500만 문장으로 학습, 구어체 오탈자 신조어에 불리하다, 토크타이저는 SentencePiece로 어휘 8002개
+- KcBERT-Base : 뉴스 댓글 대댓글 약 8,900만 문장으로 학습, 구어체 오탈자 신조어에 상대적으로 유리함, 토크나이저는 WordPiece로 어휘 약 30000개
+- max_length의 영향 : 정확도의 경우는 문장보다 짧을 경우 뒷부분 손실이 나지만 문항1의 학습문장은 최대 47토큰으로 문제없었다.
+- 배치 크기 : 추론결과에는 영향이 없다.
+- 모델선택이 분류 정확도, 추론 지연시간 , GPU/CPU 메모리 사용량에 미치는 영향 : 사용한 KoBERT a모델은 0.9003의 정확도를 보였다, 추론 지연시간은 두 모델 모두 12층 은닉 크기 768로 구조가 동일하기 댸문에 토큰수가 같다면 지연시간도 동일할것으로 예상된다. KcBERT가 약 1.34GB, KoBERT가 약 0.37GB로 전자가 약간 더 사용량이 많다. 30000개의 어휘로 임베딩의 크기가 더 크기 때문이다. 
+
+
+
+======================================================================
+[49] 설명
+======================================================================
+[문항 3] 의도 분류 한계 진단 및 보완 방안 (20점) 혼동 행렬(Confusion Matrix)과 오분류 사례 분석을 통해 학사 상담 다중 클래스 분류에서 발생하는 한계(유사 의도 간 경계 모호성, 복합 질문의 단일 라벨 한계, 클래스 불균형에 따른 소수 클래스 저성능 등)를 2가지 이상 도출하고, 데이터 증강·임계값 조정·후처리·앙상블 등 실무적 보완 방안을 제시하시오.
+
+답변
+- 현재 분류 정확도 : 0.9003
+- 유사의도 간 경계가 모호해 마감예정과제와 미제출과제라는 의도 사이에서 혼동이 발생하였다
+- 복합의도를 포함한 질문의 경우에도 혼동이 발생하엿다.
+- 부적절한 요청 속의 주제어로 인해 혼동이 발생하였다 (예시 : 누가 결정이 많은지 -> 결석에 집중)
+  
+보완방안
+- 데이터 증강
+- 임계값 조정으로 확률이 낮거나 차이가 작은 질문의 경우 되묻기
+- 앙상블을 이용해 두 모델의 확률을 평균내어 사용
+- 클래스별 가중치를 적용한다.
+
+======================================================================
+[50] 설명
+======================================================================
+[문항 4] 제출물 무결성 및 운영 보안 점검 (15점) .py 구현체를 .zip으로 압축해 제출하기 전 확인해야 할 체크리스트(상대 경로 기반 실행, pycache/가상환경/Hugging Face 가중치 캐시 제외, API 토큰·자격증명 미포함, 파일명 규칙 및 마감 기한 준수)를 작성하시오.
+
+======================================================================
+[51] 코드 (In [ ])
+======================================================================
+
